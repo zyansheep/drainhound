@@ -1322,17 +1322,21 @@ class Live:
         if self.pack is not None and pack != self.pack:
             self.repack()
         self.pack = pack
-        if reading is None or reading['now'] is None:
+        if reading is None:
             return None
         status = reading['status'] or 'Unknown'
+        mains = bool(reading['mains'])
+        kind = self.kind(status, mains)
+        # The cord can be online before the status changes or the gauge has a usable reading.
+        # Keep recording a discharge, and let a weak charger raise its own warnings later.
+        if kind != 'discharging' or (mains and not self.weak_charger(mono)):
+            self.clear_warnings()
         # The draw: the batteries' flow in their status's direction, and in any other (Unknown on battery) all of it.
         watts = (abs(reading['watts']) if status in ('Discharging', 'Charging') and reading['watts'] is not None
                  else reading['power'])
-        if watts is None:
+        if reading['now'] is None or watts is None:
             return None
         self.unit, self.nominal = reading['unit'], reading['nominal']
-        mains = bool(reading['mains'])
-        kind = self.kind(status, mains)
         if kind == 'discharging' and mains:
             self.mains_since = mono if self.mains_since is None else self.mains_since
         else:
@@ -1415,13 +1419,15 @@ class Live:
         except OSError as error:
             self.complain('last gasp', error)
 
-    def clear_gasp(self):
-        """Plugged in: not a death, the warnings start over, and those still up
-        (critical: they stay until dismissed) come down."""
+    def clear_warnings(self):
+        """Dismiss the critical notifications and rearm both warning thresholds."""
         self.warned.clear()
         for shown in self.shown:
             self.close(shown)
         self.shown.clear()
+
+    def clear_gasp(self):
+        """The battery stopped discharging, so discard the last low reading."""
         self.due, self.powering_off = None, False
         self.gasp.unlink(missing_ok=True)
 
@@ -1440,7 +1446,8 @@ class Live:
         """A notification as the early edge of the end (`early` s away; `likely` its
         middle) comes within each of WARN_SECONDS (`weak`: on a charger that can't
         keep up, where plugging in is no answer)."""
-        for limit in WARN_SECONDS:
+        # Both thresholds may already be due when a weak charger is detected.
+        for limit in reversed(WARN_SECONDS):
             if early <= limit and limit not in self.warned:
                 self.warned.update(w for w in WARN_SECONDS if w >= limit)
                 at = time.strftime('%H:%M:%S', time.localtime(self.clock() + max(0.0, early)))

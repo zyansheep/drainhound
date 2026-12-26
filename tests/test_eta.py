@@ -731,6 +731,49 @@ class EtaTests(unittest.TestCase):
         live.estimate()
         self.assertEqual(closed, [1])                                  # once.
 
+    def test_plug_in_clears_warnings_before_the_battery_status_catches_up(self):
+        b = battery(self.root, charge_now=78000, **LOW)
+        notes, closed, clock = [], [], Clock()
+        live = make_live(self.root, clock, notify=lambda *note: notes.append(note) or len(notes), close=closed.append)
+        live.params = dict(self.params, volts=[13.8] * 101, cutoff=0.056, cutoff_spread=0.0015)
+        live.warn(240, 260)
+        live.warn(40, 50)
+        mains(self.root, True)
+        live.estimate()                                               # Still Discharging.
+        self.assertEqual(closed, [1, 2])
+        self.assertTrue(live.gasp.exists())                           # Still recording the fall.
+
+        # The battery keeps falling. Once the charger proves too weak, warn again, just once.
+        with mock.patch('os.fsync'):
+            for elapsed in range(2, eta.WEAK_SECONDS + 4, 2):
+                clock.tick()
+                (b / 'charge_now').write_text(str(78000 - 200 * elapsed))
+                live.estimate()
+                if elapsed < eta.WEAK_SECONDS:
+                    self.assertEqual(len(notes), 2)
+        self.assertEqual(len(notes), 3)
+        self.assertIn("The charger can't keep up", notes[-1][1])
+        self.assertEqual(closed, [1, 2])
+        (b / 'status').write_text('Charging')
+        live.estimate()
+        self.assertEqual(closed, [1, 2, 3])
+
+    def test_plug_in_during_a_missing_gauge_reading_rearms_the_warning(self):
+        b = battery(self.root, **LOW)                                  # No charge_now yet.
+        notes, closed = [], []
+        live = make_live(self.root, notify=lambda *note: notes.append(note) or len(notes), close=closed.append)
+        live.warn(40, 50)
+        self.assertEqual(live.estimate()['class'], ['unknown'])
+        self.assertEqual(closed, [])
+        mains(self.root, True)
+        live.estimate()
+        self.assertEqual(closed, [1])
+        mains(self.root, False)                                        # Unplugged before it ever charged.
+        (b / 'charge_now').write_text('60000')
+        live.estimate()
+        self.assertEqual(len(notes), 2)
+        self.assertIn('Plug in', notes[-1][1])
+
     def test_below_low_battery_the_gauge_times_the_warnings(self):
         # The gauge falls 0.12 mAh/s while the current says half that (it falls faster near empty).
         b = battery(self.root, **dict(LOW, current_now=216000, capacity=4))
